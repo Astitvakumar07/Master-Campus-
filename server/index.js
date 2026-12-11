@@ -23,7 +23,7 @@ const port=Number(process.env.PORT||8787);
 const supabaseUrl=process.env.SUPABASE_URL;
 const serviceKey=process.env.SUPABASE_SERVICE_ROLE_KEY;
 const groqKey=process.env.GROQ_API_KEY;
-const model=process.env.GROQ_MODEL||'llama-3.3-70b-versatile';
+const model=process.env.GROQ_MODEL||'openai/gpt-oss-120b';
 const adminClient=supabaseUrl&&serviceKey?createClient(supabaseUrl,serviceKey,{auth:{persistSession:false,autoRefreshToken:false}}):null;
 const aiLimiter=new WindowRateLimiter({limit:24,windowMs:60_000,maxKeys:10_000});
 const applyAiLimit=(req,res,next)=>{const result=aiLimiter.consume(req.ip||'unknown');if(!result.allowed){res.set('Retry-After',String(Math.ceil(result.retryAfterMs/1000)));return res.status(429).json({error:'You have reached the short-term AI request limit. Please try again in a minute.'})}next()};

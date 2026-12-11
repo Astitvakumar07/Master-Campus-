@@ -10,6 +10,18 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
   status,
   headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
 });
+async function groqResult(response: Response, action: string) {
+  const raw = await response.text();
+  let result: any;
+  try { result = JSON.parse(raw); }
+  catch { result = {}; }
+  if (!response.ok) {
+    const detail = typeof result.error?.message === 'string' ? result.error.message : `Groq returned HTTP ${response.status}.`;
+    console.error('Campus AI provider request failed', { action, status: response.status, detail: detail.slice(0, 800) });
+    return { error: detail };
+  }
+  return result;
+}
 const rateWindows = new Map<string, { startedAt: number; count: number }>();
 function rateLimited(req: Request, limit = 24, windowMs = 60_000) {
   const forwarded = req.headers.get('cf-connecting-ip') || req.headers.get('x-real-ip') || req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
@@ -69,7 +81,7 @@ Deno.serve(async (req) => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` },
         body: JSON.stringify({
-          model: Deno.env.get('GROQ_MODEL') || 'llama-3.3-70b-versatile',
+          model: Deno.env.get('GROQ_MODEL') || 'openai/gpt-oss-120b',
           temperature: 0.35,
           max_tokens: 650,
           messages: [
@@ -78,11 +90,11 @@ Deno.serve(async (req) => {
           ],
         }),
       });
-      const result = await response.json();
-      if (!response.ok) return json({ error: result.error?.message || 'Groq could not answer right now.' }, 502);
+      const result = await groqResult(response, 'assistant');
+      if (result.error) return json({ error: `Campus AI provider error: ${result.error}` });
       const answer = result.choices?.[0]?.message?.content?.trim();
       if (!answer) return json({ error: 'The AI returned an empty answer.' }, 502);
-      return json({ answer, model: Deno.env.get('GROQ_MODEL') || 'llama-3.3-70b-versatile' });
+      return json({ answer, model: Deno.env.get('GROQ_MODEL') || 'openai/gpt-oss-120b' });
     }
 
     if (body.action === 'quiz') {
@@ -111,7 +123,7 @@ Deno.serve(async (req) => {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${groqKey}` },
         body: JSON.stringify({
-          model: Deno.env.get('GROQ_MODEL') || 'llama-3.3-70b-versatile',
+          model: Deno.env.get('GROQ_MODEL') || 'openai/gpt-oss-120b',
           temperature: 0.25,
           max_tokens: 2600,
           response_format: { type: 'json_object' },
@@ -121,8 +133,8 @@ Deno.serve(async (req) => {
           ],
         }),
       });
-      const result = await response.json();
-      if (!response.ok) return json({ error: result.error?.message || 'Groq could not generate the quiz.' }, 502);
+      const result = await groqResult(response, 'quiz');
+      if (result.error) return json({ error: `Campus AI provider error: ${result.error}` });
       let parsed;
       try { parsed = JSON.parse(result.choices?.[0]?.message?.content || '{}'); }
       catch { return json({ error: 'The AI returned an unreadable quiz. Try again.' }, 502); }

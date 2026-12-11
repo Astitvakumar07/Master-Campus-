@@ -61,7 +61,7 @@ Source-based quiz generation and attendance review call the `campus-ai` Supabase
 ```powershell
 npx supabase login
 npx supabase link --project-ref YOUR_PROJECT_REF
-npx supabase secrets set GROQ_API_KEY=YOUR_GROQ_API_KEY GROQ_MODEL=llama-3.3-70b-versatile
+npx supabase secrets set GROQ_API_KEY=YOUR_GROQ_API_KEY GROQ_MODEL=openai/gpt-oss-120b
 npx supabase functions deploy campus-ai
 npx supabase functions deploy campus-register
 ```
@@ -84,7 +84,7 @@ Before a real campus launch, review the SQL policies and data-retention rules wi
 | `SUPABASE_URL` | API server | Supabase project URL |
 | `SUPABASE_SERVICE_ROLE_KEY` | API server only | Verify session and read the signed-in profile; never expose to the browser |
 | `GROQ_API_KEY` | API server only | Server-side Groq access |
-| `GROQ_MODEL` | API server only | Model name, defaults to `llama-3.3-70b-versatile` |
+| `GROQ_MODEL` | API server and `campus-ai` Edge Function | Model name, defaults to `openai/gpt-oss-120b` |
 | `PORT` | API server | API port, defaults to `8787` |
 | `APP_ORIGIN` | API server | Required in production; comma-separated exact web origins allowed to call the API |
 | `TRUST_PROXY` | API server | Set to `1` only behind a trusted proxy so IP-based throttling can use forwarded client IPs |
