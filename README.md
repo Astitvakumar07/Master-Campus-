@@ -54,6 +54,7 @@ Choose **Campus Admin** under Create account to register an administrator and cr
    - `20261211000000_session_branch_semester.sql` — tracks the current semester independently for each batch and branch cohort.
    - `20261211080000_revoke_anon_security_definer.sql` — removes anonymous execution from public-schema privileged database functions.
    - `20261211090000_lock_internal_security_definer.sql` — locks internal trigger handlers and the unused legacy campus-creation RPC from API roles.
+   - `20261211110000_role_specific_profiles.sql` — adds teacher job role/designation to campus profiles.
 
    Do **not** rerun `schema.sql` on an existing database. The SQL Editor does not automatically record manually run files as migrations, so keep track of which files returned success. If unsure, inspect existing tables and columns before running anything; do not run a guessed repair query. After pending migrations complete, create an academic session and branches/subjects, then share the generated Campus ID. Verify teachers under **Teachers**, assign their branch subjects, and approve student registrations under **Students**.
 

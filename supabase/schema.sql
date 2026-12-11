@@ -35,6 +35,7 @@ create table if not exists public.profiles (
   address text,
   campus_id text unique,
   department text,
+  job_title text,
   avatar_url text,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()

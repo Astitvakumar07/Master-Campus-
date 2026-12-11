@@ -48,8 +48,11 @@ Deno.serve(async (req) => {
     const collegeRegistrationNumber = String(body.college_registration_number || '').trim().toUpperCase();
     if (!['teacher', 'student'].includes(role)) return json({ error: 'Only teacher and student accounts use this registration route.' }, 400);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || password.length < 8 || password.length > 128 || !fullName || fullName.length > 120 || !campusCode || campusCode.length > 32) return json({ error: 'Enter a valid email, a password of 8–128 characters, a name up to 120 characters, and a Campus ID.' }, 400);
+    if (!String(body.mobile || '').trim()) return json({ error: 'Enter a contact number for your campus profile.' }, 400);
     if (role === 'student' && (collegeRegistrationNumber.length < 2 || collegeRegistrationNumber.length > 80)) return json({ error: 'Enter the registration number issued to you by your college (2–80 characters).' }, 400);
-    for (const field of ['mobile','gender','department','address','guardian_name','guardian_mobile','emergency_contact_name','emergency_contact_mobile']) {
+    if (role === 'student' && !String(body.address || '').trim()) return json({ error: 'Enter your residential address.' }, 400);
+    if (role === 'teacher' && (!String(body.department || '').trim() || !String(body.job_title || '').trim())) return json({ error: 'Enter your department and job role or designation.' }, 400);
+    for (const field of ['mobile','gender','department','job_title','address','guardian_name','guardian_mobile','emergency_contact_name','emergency_contact_mobile']) {
       if (body[field] != null && String(body[field]).length > 240) return json({ error: 'One of the optional profile fields is too long.' }, 400);
     }
 
@@ -97,6 +100,7 @@ Deno.serve(async (req) => {
         session_id: sessionId,
         college_registration_number: role === 'student' ? collegeRegistrationNumber : null,
         department: body.department || null,
+        job_title: body.job_title || null,
         address: body.address || null,
         guardian_name: body.guardian_name || null,
         guardian_mobile: body.guardian_mobile || null,
@@ -105,6 +109,13 @@ Deno.serve(async (req) => {
       },
     });
     if (error) return json({ error: error.message }, 400);
+    const { error: profileError } = await admin.from('profiles')
+      .update({ job_title: role === 'teacher' ? String(body.job_title || '').trim() || null : null })
+      .eq('id', data.user.id);
+    if (profileError) {
+      await admin.auth.admin.deleteUser(data.user.id);
+      throw profileError;
+    }
     if (role === 'teacher') {
       // Keep the campus approval queue reliable even if the Auth enrollment
       // trigger was missed during an earlier partial schema setup.
