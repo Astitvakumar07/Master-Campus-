@@ -15,7 +15,7 @@ The web app opens at the Vite URL printed in the terminal (normally `http://loca
 
 `npm run dev` starts both Vite and the API server. `npm run build` creates the production frontend in `dist/`. For production, deploy the built site and Node API behind HTTPS. Reverse proxy `/api` to the Node API on the same domain where possible. If using a separate API domain, set `VITE_API_BASE_URL` and `APP_ORIGIN` to the exact origins, and add that API origin to `connect-src` in `vercel.json`'s Content Security Policy.
 
-Run `npm test` for the automated API security, file/link validation, AI quiz response and rate-limiter checks, and `npm run build` to verify the production frontend bundle. These checks do not connect to or validate your live Supabase project.
+Run `npm test` for the automated API security, file/link validation, AI quiz response and rate-limiter checks, and `npm run build` to verify the production frontend bundle. GitHub Actions runs both checks on pushes to `main` and pull requests. These checks do not connect to or validate your live Supabase project.
 
 ## Configure Supabase and Groq
 
@@ -51,6 +51,9 @@ Choose **Campus Admin** under Create account to register an administrator and cr
    - `20261012000000_college_registration_number.sql` — stores the college-issued student registration number separately and prevents duplicates within a campus.
    - `20261013000000_class_teacher_assignment.sql` — makes class-level admin assignments control teacher class access; use the Classes screen to assign or remove teachers.
    - `20261014000000_fix_campus_admin_class_rls.sql` — restores campus-scoped permissions for admins to create classes, link subjects and assign teachers.
+   - `20261211000000_session_branch_semester.sql` — tracks the current semester independently for each batch and branch cohort.
+   - `20261211080000_revoke_anon_security_definer.sql` — removes anonymous execution from public-schema privileged database functions.
+   - `20261211090000_lock_internal_security_definer.sql` — locks internal trigger handlers and the unused legacy campus-creation RPC from API roles.
 
    Do **not** rerun `schema.sql` on an existing database. The SQL Editor does not automatically record manually run files as migrations, so keep track of which files returned success. If unsure, inspect existing tables and columns before running anything; do not run a guessed repair query. After pending migrations complete, create an academic session and branches/subjects, then share the generated Campus ID. Verify teachers under **Teachers**, assign their branch subjects, and approve student registrations under **Students**.
 
@@ -73,6 +76,8 @@ The linked Supabase project supplies `SUPABASE_URL`, `SUPABASE_ANON_KEY`, and `S
 The app has a web app manifest, installable PWA shell, and responsive layout. Deploy the frontend and API on HTTPS first. Android users can install the PWA from a supported browser. For a Play Store release, package the hosted PWA as an Android Trusted Web Activity (TWA) with Bubblewrap, generate a signed Android App Bundle (AAB), host the generated Digital Asset Links file at `https://YOUR_DOMAIN/.well-known/assetlinks.json`, then upload the AAB in Google Play Console. TWA release also needs a final app id, signing key, Play developer account, privacy policy, and Play listing assets; those depend on your domain and publisher identity.
 
 Before a real campus launch, review the SQL policies and data-retention rules with your institution. This schema is intended for a clean database; existing campus tables need a reviewed migration and must not be overwritten with the fresh-install schema.
+
+Read [SECURITY_RECOVERY.md](SECURITY_RECOVERY.md) for release checks, incident response, Vercel rollback guidance, manual free-plan database backup steps, and restore rehearsal requirements. Supabase Free does not provide automatic daily backups; uploaded Storage objects and Auth users need separate recovery handling.
 
 ## Environment variables
 
