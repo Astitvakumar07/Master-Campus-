@@ -85,7 +85,15 @@ function App(){
     return()=>{window.removeEventListener('beforeinstallprompt',onInstall);window.removeEventListener('appinstalled',onInstalled)};
   },[]);
   const installApp=async()=>{if(!installPrompt)return;await installPrompt.prompt();await installPrompt.userChoice;setInstallPrompt(null)};
-  const changeRole=(next)=>{if(isSupabaseConfigured&&user&&next!==profile?.role)return;setRole(next);localStorage.setItem('mc-role',next);setView('Overview');setMenuOpen(false)};
+  const changeRole=async(next)=>{
+    if(isSupabaseConfigured&&user&&next!==profile?.role){
+      const {error}=await supabase.auth.signOut();
+      if(error){notify(`Could not switch accounts: ${error.message}`);return}
+      setUser(null);setProfile(null);setAuthMode('login');setRole(next);localStorage.setItem('mc-role',next);setView('Overview');setMenuOpen(false);
+      notify(`Signed out. Sign in with your ${roles[next]||'campus'} account.`);return;
+    }
+    setRole(next);localStorage.setItem('mc-role',next);setView('Overview');setMenuOpen(false);
+  };
   const notify=(message)=>setToast(message);
   const doSignOut=async()=>{if(isSupabaseConfigured)await supabase.auth.signOut();setUser(null);setProfile(null);notify('Signed out.')};
 
@@ -119,7 +127,7 @@ Private learning context for this signed-in student only: ${classes.length} acti
     {menuOpen&&<button className="scrim" aria-label="Close navigation" onClick={()=>setMenuOpen(false)}/>}
     <aside className={`sidebar ${menuOpen?'sidebar-open':''}`}>
       <a className="brand" href="#home" onClick={e=>{e.preventDefault();setView('Overview')}}><span className="brand-symbol"><GraduationCap size={22}/></span><span className="brand-word">master<span>campus</span></span></a>
-      <div className="workspace-switch"><span>{isSupabaseConfigured?'YOUR WORKSPACE':'DEMO WORKSPACE'}</span><div className="select-wrap"><Building2 size={16}/><select aria-label="Switch workspace" value={role} disabled={isSupabaseConfigured&&!!user} onChange={e=>changeRole(e.target.value)}>{Object.entries(roles).map(([key,label])=><option key={key} value={key}>{label} workspace</option>)}</select><ChevronDown size={15}/></div></div>
+      <div className="workspace-switch"><span>{isSupabaseConfigured?'YOUR WORKSPACE':'DEMO WORKSPACE'}</span><div className="select-wrap"><Building2 size={16}/><select aria-label="Switch workspace" value={role} onChange={e=>changeRole(e.target.value)}>{Object.entries(roles).map(([key,label])=><option key={key} value={key}>{label} workspace</option>)}</select><ChevronDown size={15}/></div></div>
       <div className="nav-caption">MENU</div>
       <nav className="side-nav">{navItems.map(([label,Icon])=><button key={label} className={`nav-link ${view===label?'selected':''}`} onClick={()=>{setView(label);setMenuOpen(false)}}><Icon size={18}/><span>{label}</span>{label==='Assignments'&&role==='student'&&<i>3</i>}</button>)}</nav>
       <div className="side-bottom"><div className="support-card"><div className="support-icon"><CircleHelp size={17}/></div><b>Need a hand?</b><span>We’re here to help you thrive.</span><button onClick={()=>notify('Campus support contact details will appear here.')}>Visit help centre <ArrowRight size={14}/></button></div>
