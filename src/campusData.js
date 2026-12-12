@@ -6,18 +6,33 @@ function check({data,error}){if(error)throw error;return data}
 
 export async function loadMyClasses(user,role){
   requireCampus();
-  if(role==='student')return check(await supabase.from('class_memberships').select('id,status,class:classes(id,code,name,department,course_level,term,description,branch_id,branch:branches(name,code))').eq('student_id',user.id).eq('status','active')).map(x=>x.class).filter(Boolean);
+  const classFields='id,code,name,department,course_level,term,description,branch_id,academic_session_id,branch:branches!classes_branch_id_fkey(name,code),session:academic_sessions!classes_academic_session_id_fkey(name)';
+  if(role==='student')return check(await supabase.from('class_memberships').select(`id,status,class:classes!class_memberships_class_id_fkey(${classFields})`).eq('student_id',user.id).eq('status','active')).map(x=>x.class).filter(Boolean);
   if(role==='teacher'){
     const direct=await supabase.from('class_teachers').select('class_id').eq('teacher_id',user.id);
     if(direct.error)throw direct.error;
     const classIds=[...new Set((direct.data||[]).map(x=>x.class_id).filter(Boolean))];
     if(!classIds.length)return [];
-    return check(await supabase.from('classes').select('id,code,name,department,course_level,term,description,branch_id').in('id',classIds).eq('is_archived',false));
+    const classes=check(await supabase.from('classes').select(classFields).in('id',classIds).eq('is_archived',false).order('code'));
+    const assignments=await queryClassSubjectTeacherAssignments(user.id);
+    const byClass=new Map();
+    for(const item of assignments){const items=byClass.get(item.class_id)||[];items.push({id:item.class_subject_id,subject:item.subject,semester:item.semester});byClass.set(item.class_id,items)}
+    return classes.map(c=>({...c,teachingSubjects:byClass.get(c.id)||[]}));
   }
-  return check(await supabase.from('classes').select('id,code,name,department,course_level,term,description,branch_id,academic_session_id').eq('is_archived',false).order('code'));
+  return check(await supabase.from('classes').select(classFields).eq('is_archived',false).order('code'));
 }
-export async function requestClassEnrollment(code,user,registrationNumber){
-  requireCampus();const cls=check(await supabase.from('classes').select('id,code').eq('code',code.trim().toUpperCase()).eq('is_archived',false).single());
+export async function loadStudentAvailableClasses(user){
+  requireCampus();
+  const enrollment=check(await supabase.from('campus_enrollments').select('branch_id,session_id').eq('user_id',user.id).eq('status','active').maybeSingle());
+  if(!enrollment?.branch_id||!enrollment?.session_id)return [];
+  const classes=check(await supabase.from('classes').select('id,code,name,department,course_level,term,branch_id,academic_session_id,branch:branches!classes_branch_id_fkey(name,code),session:academic_sessions!classes_academic_session_id_fkey(name)').eq('branch_id',enrollment.branch_id).eq('academic_session_id',enrollment.session_id).eq('is_archived',false).order('code'));
+  if(!classes.length)return [];
+  const memberships=check(await supabase.from('class_memberships').select('class_id,status').eq('student_id',user.id).in('class_id',classes.map(row=>row.id)));
+  const statusByClass=new Map(memberships.map(row=>[row.class_id,row.status]));
+  return classes.map(row=>({...row,membership_status:statusByClass.get(row.id)||null}));
+}
+export async function requestClassEnrollment(classId,user,registrationNumber){
+  requireCampus();const cls=check(await supabase.from('classes').select('id,code').eq('id',classId).eq('is_archived',false).single());
   const existing=check(await supabase.from('class_memberships').select('id,status').eq('class_id',cls.id).eq('student_id',user.id).maybeSingle());
   if(existing){if(existing.status==='active')throw new Error('You already belong to that class.');if(existing.status==='pending')throw new Error('Your request is already waiting for teacher approval.');}
   if(existing?.status==='rejected')return check(await supabase.from('class_memberships').update({status:'pending',registration_number:registrationNumber||null,reviewed_by:null,reviewed_at:null,requested_at:new Date().toISOString()}).eq('id',existing.id).select().single());
@@ -29,23 +44,85 @@ export async function createClass(user,fields){
 }
 export async function listBranches(){requireCampus();return check(await supabase.from('branches').select('id,name,code,description').eq('is_active',true).order('name'))}
 export async function listSubjects(branchId){requireCampus();let q=supabase.from('subjects').select('id,branch_id,name,code').order('name');if(branchId)q=q.eq('branch_id',branchId);return check(await q)}
-export async function loadClassSubjects(classId){requireCampus();return check(await supabase.from('class_subjects').select('id,subject:subjects(id,name,code),branch:branches(name,code)').eq('class_id',classId))}
-export async function saveClassRoutine(user,fields){requireCampus();return check(await supabase.from('class_routines').insert({...fields,teacher_id:user.id,created_by:user.id}).select().single())}
-export async function loadTeacherAssignments(){
+export async function loadClassSubjects(classId){
   requireCampus();
-  const rows=check(await supabase.from('branch_teachers').select('branch_id,subject_id,teacher_id,created_at').order('created_at',{ascending:false}));
+  const links=check(await supabase.from('class_subjects').select('id,class_id,branch_id,subject_id,academic_session_id,semester').eq('class_id',classId).order('semester').order('subject_id'));
+  if(!links.length)return [];
+  const subjects=check(await supabase.from('subjects').select('id,name,code').in('id',[...new Set(links.map(x=>x.subject_id))]));
+  const byId=new Map(subjects.map(x=>[x.id,x]));
+  return links.map(link=>({...link,subject:byId.get(link.subject_id)||null})).filter(x=>x.subject);
+}
+export async function loadClassRoutines(classIds){
+  requireCampus();
+  if(!classIds?.length)return [];
+  const rows=check(await supabase.from('class_routines').select('id,class_id,class_subject_id,teacher_id,weekday,starts_at,ends_at,room').in('class_id',classIds).order('weekday').order('starts_at'));
   if(!rows.length)return [];
-  const branchIds=[...new Set(rows.map(x=>x.branch_id))],subjectIds=[...new Set(rows.map(x=>x.subject_id))],teacherIds=[...new Set(rows.map(x=>x.teacher_id))];
-  const [branches,subjects,teachers]=await Promise.all([
-    supabase.from('branches').select('id,name,code').in('id',branchIds),
-    supabase.from('subjects').select('id,branch_id,name,code').in('id',subjectIds),
+  const subjectIds=[...new Set(rows.map(row=>row.class_subject_id).filter(Boolean))];
+  const classIdsWithRows=[...new Set(rows.map(row=>row.class_id))];
+  const [classSubjects,classes]=await Promise.all([
+    subjectIds.length?supabase.from('class_subjects').select('id,subject_id,semester').in('id',subjectIds):Promise.resolve({data:[],error:null}),
+    supabase.from('classes').select('id,name,code').in('id',classIdsWithRows),
+  ]);
+  if(classSubjects.error)throw classSubjects.error;
+  if(classes.error)throw classes.error;
+  const links=classSubjects.data||[],linkedSubjectIds=[...new Set(links.map(link=>link.subject_id))];
+  const subjects=linkedSubjectIds.length?check(await supabase.from('subjects').select('id,name,code').in('id',linkedSubjectIds)):[];
+  const linkById=new Map(links.map(link=>[link.id,link])),subjectById=new Map(subjects.map(subject=>[subject.id,subject])),classById=new Map((classes.data||[]).map(row=>[row.id,row]));
+  return rows.map(row=>{const link=linkById.get(row.class_subject_id);return {...row,class:classById.get(row.class_id)||null,class_subject:link?{...link,subject:subjectById.get(link.subject_id)||null}:null}});
+}
+export async function loadCampusRoutines(){
+  requireCampus();
+  const rows=check(await supabase.from('class_routines').select('id,class_id,class_subject_id,teacher_id,weekday,starts_at,ends_at,room').order('weekday').order('starts_at'));
+  if(!rows.length)return [];
+  const classIds=[...new Set(rows.map(row=>row.class_id))],classSubjectIds=[...new Set(rows.map(row=>row.class_subject_id).filter(Boolean))],teacherIds=[...new Set(rows.map(row=>row.teacher_id).filter(Boolean))];
+  const [classRows,subjectRows,teacherRows]=await Promise.all([
+    supabase.from('classes').select('id,code,name,term,branch_id,academic_session_id').in('id',classIds),
+    classSubjectIds.length?supabase.from('class_subjects').select('id,subject_id,semester').in('id',classSubjectIds):Promise.resolve({data:[],error:null}),
+    teacherIds.length?supabase.from('profiles').select('id,full_name,email').in('id',teacherIds):Promise.resolve({data:[],error:null}),
+  ]);
+  for(const result of [classRows,subjectRows,teacherRows])if(result.error)throw result.error;
+  const classes=classRows.data||[],classSubjects=subjectRows.data||[],subjectIds=[...new Set(classSubjects.map(row=>row.subject_id))],branchIds=[...new Set(classes.map(row=>row.branch_id).filter(Boolean))],sessionIds=[...new Set(classes.map(row=>row.academic_session_id).filter(Boolean))];
+  const [subjects,branches,sessions]=await Promise.all([
+    subjectIds.length?supabase.from('subjects').select('id,name,code').in('id',subjectIds):Promise.resolve({data:[],error:null}),
+    branchIds.length?supabase.from('branches').select('id,name,code').in('id',branchIds):Promise.resolve({data:[],error:null}),
+    sessionIds.length?supabase.from('academic_sessions').select('id,name').in('id',sessionIds):Promise.resolve({data:[],error:null}),
+  ]);
+  for(const result of [subjects,branches,sessions])if(result.error)throw result.error;
+  const classById=new Map(classes.map(row=>[row.id,row])),classSubjectById=new Map(classSubjects.map(row=>[row.id,row])),subjectById=new Map((subjects.data||[]).map(row=>[row.id,row])),branchById=new Map((branches.data||[]).map(row=>[row.id,row])),sessionById=new Map((sessions.data||[]).map(row=>[row.id,row])),teacherById=new Map((teacherRows.data||[]).map(row=>[row.id,row]));
+  return rows.map(row=>{const cls=classById.get(row.class_id),link=classSubjectById.get(row.class_subject_id);return {...row,class:cls?{...cls,branch:branchById.get(cls.branch_id)||null,session:sessionById.get(cls.academic_session_id)||null}:null,class_subject:link?{...link,subject:subjectById.get(link.subject_id)||null}:null,teacher:teacherById.get(row.teacher_id)||null}});
+}
+export async function saveClassRoutine(user,fields){
+  requireCampus();
+  if(!fields.class_subject_id)throw new Error('Choose the subject this routine belongs to.');
+  const class_subject_id=await resolveClassSubject(user,fields.class_id,fields.class_subject_id);
+  if(!fields.starts_at||!fields.ends_at||fields.starts_at>=fields.ends_at)throw new Error('Choose a valid start and end time.');
+  return check(await supabase.from('class_routines').insert({...fields,class_subject_id,teacher_id:user.id,created_by:user.id}).select().single());
+}
+async function queryClassSubjectTeacherAssignments(teacherId){
+  requireCampus();
+  let assignmentsQuery=supabase.from('class_subject_teachers').select('class_id,class_subject_id,teacher_id,assigned_by,created_at').order('created_at',{ascending:false});
+  if(teacherId)assignmentsQuery=assignmentsQuery.eq('teacher_id',teacherId);
+  const rows=check(await assignmentsQuery);
+  if(!rows.length)return [];
+  const classIds=[...new Set(rows.map(x=>x.class_id))],classSubjectIds=[...new Set(rows.map(x=>x.class_subject_id))],teacherIds=[...new Set(rows.map(x=>x.teacher_id))];
+  const [classSubjects,classes,teachers]=await Promise.all([
+    supabase.from('class_subjects').select('id,class_id,branch_id,subject_id,academic_session_id,semester').in('id',classSubjectIds),
+    supabase.from('classes').select('id,code,name,term,branch_id,academic_session_id').in('id',classIds),
     supabase.from('profiles').select('id,full_name,email').in('id',teacherIds),
   ]);
-  for(const result of [branches,subjects,teachers])if(result.error)throw result.error;
-  const byBranch=new Map((branches.data||[]).map(x=>[x.id,x])),bySubject=new Map((subjects.data||[]).map(x=>[x.id,x])),byTeacher=new Map((teachers.data||[]).map(x=>[x.id,x]));
-  return rows.map(x=>({...x,branch:byBranch.get(x.branch_id),subject:bySubject.get(x.subject_id),teacher:byTeacher.get(x.teacher_id)}));
+  for(const result of [classSubjects,classes,teachers])if(result.error)throw result.error;
+  const subjectIds=[...new Set((classSubjects.data||[]).map(x=>x.subject_id))],branchIds=[...new Set((classes.data||[]).map(x=>x.branch_id).filter(Boolean))],sessionIds=[...new Set((classes.data||[]).map(x=>x.academic_session_id).filter(Boolean))];
+  const [subjects,branches,sessions]=await Promise.all([
+    subjectIds.length?supabase.from('subjects').select('id,name,code').in('id',subjectIds):Promise.resolve({data:[],error:null}),
+    branchIds.length?supabase.from('branches').select('id,name,code').in('id',branchIds):Promise.resolve({data:[],error:null}),
+    sessionIds.length?supabase.from('academic_sessions').select('id,name').in('id',sessionIds):Promise.resolve({data:[],error:null}),
+  ]);
+  for(const result of [subjects,branches,sessions])if(result.error)throw result.error;
+  const byClassSubject=new Map((classSubjects.data||[]).map(x=>[x.id,x])),byClass=new Map((classes.data||[]).map(x=>[x.id,x])),bySubject=new Map((subjects.data||[]).map(x=>[x.id,x])),byBranch=new Map((branches.data||[]).map(x=>[x.id,x])),bySession=new Map((sessions.data||[]).map(x=>[x.id,x])),byTeacher=new Map((teachers.data||[]).map(x=>[x.id,x]));
+  return rows.map(x=>{const link=byClassSubject.get(x.class_subject_id),classRow=byClass.get(x.class_id);return {...x,class:classRow,branch:byBranch.get(classRow?.branch_id),session:bySession.get(classRow?.academic_session_id),subject:bySubject.get(link?.subject_id),semester:link?.semester??null,teacher:byTeacher.get(x.teacher_id)}}).filter(x=>x.class&&x.subject);
 }
-export async function loadTeacherBranchSubjects(user){requireCampus();return check(await supabase.from('branch_teachers').select('branch_id,subject_id,branch:branches!branch_teachers_branch_id_fkey(id,name,code,campus_id),subject:subjects!branch_teachers_branch_id_subject_id_fkey(id,name,code)').eq('teacher_id',user.id))}
+export async function loadTeacherAssignments(){return queryClassSubjectTeacherAssignments()}
+export async function loadTeacherClassSubjectAssignments(user){return queryClassSubjectTeacherAssignments(user.id)}
 export async function getAdminCampus(){requireCampus();const {data,error}=await supabase.from('campus_admins').select('campus_id,campus:campuses(id,name,campus_code,address)').eq('user_id',(await supabase.auth.getUser()).data.user.id).limit(1).maybeSingle();if(error)throw error;if(!data)throw new Error('Your account has not been assigned to a campus yet.');return data.campus}
 export async function createBranch(user,fields){requireCampus();const campus=await getAdminCampus();return check(await supabase.from('branches').insert({...fields,campus_id:campus.id,code:fields.code.trim().toUpperCase(),created_by:user.id}).select().single())}
 export async function createAcademicSession(fields){requireCampus();const campus=await getAdminCampus();return check(await supabase.from('academic_sessions').insert({...fields,campus_id:campus.id}).select().single())}
@@ -56,66 +133,38 @@ export async function addSessionBranchSubject({sessionId,branchId,name,code,seme
 export async function removeSessionBranchSubject({sessionId,branchId,subjectId}){requireCampus();const {data,error}=await supabase.from('session_branch_subjects').delete().eq('session_id',sessionId).eq('branch_id',branchId).eq('subject_id',subjectId).select('subject_id').maybeSingle();if(error)throw error;if(!data)throw new Error('This subject was not removed. Refresh the curriculum list and try again.');return data}
 export async function updateCohortSemester(sessionId,branchId,semester){requireCampus();if(!Number.isInteger(semester)||semester<1||semester>12)throw new Error('Choose a semester from 1 to 12.');return check(await supabase.from('session_branches').update({current_semester:semester}).eq('session_id',sessionId).eq('branch_id',branchId).select('current_semester').single())}
 export async function createSubject(fields){requireCampus();return check(await supabase.from('subjects').insert({...fields,code:fields.code.trim().toUpperCase()}).select().single())}
-export async function syncBranchTeachersToClasses(adminId,{branch_id,subject_ids,class_ids}){
+export async function assignTeacherToClassSubject({classId,classSubjectId,teacherId,adminId}){
   requireCampus();
-  let q=supabase.from('class_subjects').select('class_id,branch_id,subject_id').eq('branch_id',branch_id);
-  if(class_ids?.length)q=q.in('class_id',class_ids);
-  const classLinks=check(await q);
-  if(!classLinks.length)return 0;
-  const assignments=check(await supabase.from('branch_teachers').select('branch_id,subject_id,teacher_id').eq('branch_id',branch_id).in('subject_id',subject_ids));
-  if(!assignments.length)return 0;
-  const allSubjectIds=[...new Set([...classLinks.map(x=>x.subject_id),...assignments.map(x=>x.subject_id)])];
-  const subjects=check(await supabase.from('subjects').select('id,branch_id,code,name').eq('branch_id',branch_id).in('id',allSubjectIds));
-  const subjectKey=new Map(subjects.map(s=>[s.id,`${s.branch_id}:${String(s.code||s.name).trim().toLowerCase()}`]));
-  const bySubject=new Map();for(const row of assignments){const key=subjectKey.get(row.subject_id)||`${row.branch_id}:${row.subject_id}`;const list=bySubject.get(key)||[];list.push(row.teacher_id);bySubject.set(key,list)}
-  const rows=[...new Map(classLinks.flatMap(link=>(bySubject.get(subjectKey.get(link.subject_id)||`${link.branch_id}:${link.subject_id}`)||[]).map(teacher_id=>[`${link.class_id}:${teacher_id}`,{class_id:link.class_id,teacher_id,added_by:adminId}]))).values()];
-  if(rows.length)check(await supabase.from('class_teachers').upsert(rows,{onConflict:'class_id,teacher_id',ignoreDuplicates:true}));
-  return rows.length;
+  return check(await supabase.from('class_subject_teachers').insert({class_id:classId,class_subject_id:classSubjectId,teacher_id:teacherId,assigned_by:adminId}).select().single());
 }
-export async function syncAllBranchTeachersToClasses(adminId){
+export async function unassignTeacherFromClassSubject({classId,classSubjectId,teacherId}){
   requireCampus();
-  const [assignments,classLinks]=await Promise.all([supabase.from('branch_teachers').select('branch_id,subject_id,teacher_id'),supabase.from('class_subjects').select('class_id,branch_id,subject_id')]);
-  if(assignments.error)throw assignments.error;if(classLinks.error)throw classLinks.error;
-  const allRows=[...(assignments.data||[]),...(classLinks.data||[])];
-  if(!allRows.length)return 0;
-  const subjectIds=[...new Set(allRows.map(x=>x.subject_id).filter(Boolean))];
-  const {data:subjects,error:subjectError}=await supabase.from('subjects').select('id,branch_id,code,name').in('id',subjectIds);
-  if(subjectError)throw subjectError;
-  const subjectKey=new Map((subjects||[]).map(s=>[s.id,`${s.branch_id}:${String(s.code||s.name).trim().toLowerCase()}`]));
-  const assigned=new Map();for(const row of assignments.data||[]){const key=subjectKey.get(row.subject_id)||`${row.branch_id}:${row.subject_id}`,list=assigned.get(key)||[];list.push(row.teacher_id);assigned.set(key,list)}
-  const rows=[...new Map((classLinks.data||[]).flatMap(link=>(assigned.get(subjectKey.get(link.subject_id)||`${link.branch_id}:${link.subject_id}`)||[]).map(teacher_id=>[`${link.class_id}:${teacher_id}`,{class_id:link.class_id,teacher_id,added_by:adminId}]))).values()];
-  if(rows.length)check(await supabase.from('class_teachers').upsert(rows,{onConflict:'class_id,teacher_id',ignoreDuplicates:true}));
-  return rows.length;
-}
-export async function assignBranchTeacher(user,{branch_id,subject_id,teacher_id}){requireCampus();check(await supabase.from('branch_teachers').upsert({branch_id,subject_id,teacher_id,assigned_by:user.id},{onConflict:'branch_id,subject_id,teacher_id',ignoreDuplicates:true}));return syncBranchTeachersToClasses(user.id,{branch_id,subject_ids:[subject_id]})}
-export async function unassignBranchTeacher({branch_id,subject_id,teacher_id}){
-  requireCampus();
-  const links=check(await supabase.from('class_subjects').select('class_id').eq('branch_id',branch_id).eq('subject_id',subject_id));
-  const removed=check(await supabase.from('branch_teachers').delete().eq('branch_id',branch_id).eq('subject_id',subject_id).eq('teacher_id',teacher_id).select().maybeSingle());
-  const classIds=[...new Set(links.map(x=>x.class_id))];
-  if(classIds.length){
-    const [classSubjects,remaining]=await Promise.all([supabase.from('class_subjects').select('class_id,branch_id,subject_id').in('class_id',classIds),supabase.from('branch_teachers').select('branch_id,subject_id').eq('teacher_id',teacher_id)]);
-    if(classSubjects.error)throw classSubjects.error;if(remaining.error)throw remaining.error;
-    const pairs=new Set((remaining.data||[]).map(x=>`${x.branch_id}:${x.subject_id}`));
-    const stillAssigned=new Set((classSubjects.data||[]).filter(x=>pairs.has(`${x.branch_id}:${x.subject_id}`)).map(x=>x.class_id));
-    const revoke=classIds.filter(id=>!stillAssigned.has(id));
-    if(revoke.length)check(await supabase.from('class_teachers').delete().eq('teacher_id',teacher_id).in('class_id',revoke));
-  }
+  const removed=check(await supabase.from('class_subject_teachers').delete().eq('class_id',classId).eq('class_subject_id',classSubjectId).eq('teacher_id',teacherId).select().maybeSingle());
+  if(!removed)throw new Error('That teacher is no longer assigned to this class subject. Refresh the assignment list.');
   return removed;
 }
-export async function loadClassTeacherAssignments(classIds){requireCampus();if(!classIds.length)return [];return check(await supabase.from('class_teachers').select('class_id,teacher_id').in('class_id',classIds))}
-export async function assignTeacherToClass(classId,teacherId,adminId){requireCampus();return check(await supabase.from('class_teachers').insert({class_id:classId,teacher_id:teacherId,added_by:adminId}).select().single())}
-export async function assignTeacherToClassSubject({classId,branchId,subjectId,teacherId,adminId}){
+export async function unassignTeacherFromClass(classId,teacherId){
   requireCampus();
-  check(await supabase.from('class_subjects').upsert({class_id:classId,branch_id:branchId,subject_id:subjectId},{onConflict:'class_id,subject_id',ignoreDuplicates:true}));
-  check(await supabase.from('branch_teachers').upsert({branch_id:branchId,subject_id:subjectId,teacher_id:teacherId,assigned_by:adminId},{onConflict:'branch_id,subject_id,teacher_id',ignoreDuplicates:true}));
-  check(await supabase.from('class_teachers').upsert({class_id:classId,teacher_id:teacherId,added_by:adminId},{onConflict:'class_id,teacher_id',ignoreDuplicates:true}));
-  return true;
+  const removed=check(await supabase.from('class_subject_teachers').delete().eq('class_id',classId).eq('teacher_id',teacherId).select('id'));
+  if(!removed.length)throw new Error('That teacher has no subject assignments in this class. Refresh the assignment list.');
+  return removed;
 }
-export async function unassignTeacherFromClass(classId,teacherId){requireCampus();return check(await supabase.from('class_teachers').delete().eq('class_id',classId).eq('teacher_id',teacherId).select().maybeSingle())}
-async function resolveClassSubject(user,classId,requested){if(requested)return requested;const links=check(await supabase.from('class_subjects').select('id,subject_id').eq('class_id',classId));if(!links.length)throw new Error('This class has no subject assigned yet.');const assignments=check(await supabase.from('branch_teachers').select('subject_id').eq('teacher_id',user.id).in('subject_id',links.map(x=>x.subject_id)));const allowed=new Set(assignments.map(x=>x.subject_id));const link=links.find(x=>allowed.has(x.subject_id));if(!link)throw new Error('You are not assigned to a subject in this class.');return link.id}
-export async function loadClassRoster(classId){requireCampus();const [roster,classResult]=await Promise.all([supabase.from('class_memberships').select('student_id,registration_number,requested_at,reviewed_at,student:profiles!class_memberships_student_id_fkey(id,full_name,campus_id,email,mobile,gender,address)').eq('class_id',classId).eq('status','active'),supabase.from('classes').select('branch:branches(campus_id)').eq('id',classId).single()]);if(roster.error)throw roster.error;if(classResult.error)throw classResult.error;const rows=roster.data||[];if(!rows.length)return [];const {data:enrollments,error}=await supabase.from('campus_enrollments').select('user_id,student_code,college_registration_number,college_roll_number').eq('campus_id',classResult.data.branch?.campus_id).in('user_id',rows.map(x=>x.student_id));if(error)throw error;const codes=new Map((enrollments||[]).map(x=>[x.user_id,x]));return rows.map(x=>({...x,registration_number:codes.get(x.student_id)?.college_registration_number||x.registration_number||codes.get(x.student_id)?.student_code||x.student?.campus_id||null,roll_number:codes.get(x.student_id)?.college_roll_number||null,member_since:x.reviewed_at||x.requested_at})).sort((a,b)=>{const left=a.registration_number||'',right=b.registration_number||'';if(!left)return right?1:(a.student?.full_name||'').localeCompare(b.student?.full_name||'');if(!right)return -1;return left.localeCompare(right,undefined,{numeric:true,sensitivity:'base'})})}
-export async function loadPendingClassMemberships(classIds){requireCampus();if(!classIds?.length)return [];const rows=check(await supabase.from('class_memberships').select('class_id,student_id,registration_number,requested_at,class:classes(code,name),student:profiles!class_memberships_student_id_fkey(id,full_name,email,mobile,campus_id)').in('class_id',classIds).eq('status','pending').order('requested_at'));if(!rows.length)return [];const enrollments=check(await supabase.from('campus_enrollments').select('user_id,student_code,college_registration_number,college_roll_number').in('user_id',rows.map(x=>x.student_id)));const byUser=new Map(enrollments.map(x=>[x.user_id,x]));return rows.map(row=>{const enrollment=byUser.get(row.student_id);return {...row,registration_number:enrollment?.college_registration_number||row.registration_number||enrollment?.student_code||row.student?.campus_id||null,roll_number:enrollment?.college_roll_number||null}}).sort((a,b)=>{const classOrder=(a.class?.code||'').localeCompare(b.class?.code||'');if(classOrder)return classOrder;return (a.registration_number||'').localeCompare(b.registration_number||'',undefined,{numeric:true,sensitivity:'base'})})}
+async function resolveClassSubject(user,classId,requested){
+  const links=check(await supabase.from('class_subjects').select('id').eq('class_id',classId));
+  if(!links.length)throw new Error('This class has no subject assigned yet.');
+  const assigned=check(await supabase.from('class_subject_teachers').select('class_subject_id').eq('class_id',classId).eq('teacher_id',user.id));
+  const allowed=new Set(assigned.map(x=>x.class_subject_id));
+  if(requested){
+    if(!links.some(link=>link.id===requested))throw new Error('Choose a subject that belongs to this class.');
+    if(!allowed.has(requested))throw new Error('You are not assigned to this class subject. Ask the campus admin to update your assignment.');
+    return requested;
+  }
+  const match=links.find(link=>allowed.has(link.id));
+  if(match)return match.id;
+  throw new Error('You are not assigned to a subject in this class.');
+}
+export async function loadClassRoster(classId){requireCampus();const [roster,classResult]=await Promise.all([supabase.from('class_memberships').select('student_id,registration_number,requested_at,reviewed_at,student:profiles!class_memberships_student_id_fkey(id,full_name,campus_id,email,mobile,gender,address)').eq('class_id',classId).eq('status','active'),supabase.from('classes').select('branch:branches!classes_branch_id_fkey(campus_id)').eq('id',classId).single()]);if(roster.error)throw roster.error;if(classResult.error)throw classResult.error;const rows=roster.data||[];if(!rows.length)return [];const {data:enrollments,error}=await supabase.from('campus_enrollments').select('user_id,student_code,college_registration_number,college_roll_number').eq('campus_id',classResult.data.branch?.campus_id).in('user_id',rows.map(x=>x.student_id));if(error)throw error;const codes=new Map((enrollments||[]).map(x=>[x.user_id,x]));return rows.map(x=>({...x,registration_number:codes.get(x.student_id)?.college_registration_number||x.registration_number||codes.get(x.student_id)?.student_code||x.student?.campus_id||null,roll_number:codes.get(x.student_id)?.college_roll_number||null,member_since:x.reviewed_at||x.requested_at})).sort((a,b)=>{const left=a.registration_number||'',right=b.registration_number||'';if(!left)return right?1:(a.student?.full_name||'').localeCompare(b.student?.full_name||'');if(!right)return -1;return left.localeCompare(right,undefined,{numeric:true,sensitivity:'base'})})}
+export async function loadPendingClassMemberships(classIds){requireCampus();if(!classIds?.length)return [];const rows=check(await supabase.from('class_memberships').select('class_id,student_id,registration_number,requested_at,class:classes!class_memberships_class_id_fkey(code,name,term,branch:branches!classes_branch_id_fkey(code,name),session:academic_sessions!classes_academic_session_id_fkey(name)),student:profiles!class_memberships_student_id_fkey(id,full_name,email,mobile,campus_id)').in('class_id',classIds).eq('status','pending').order('requested_at'));if(!rows.length)return [];const enrollments=check(await supabase.from('campus_enrollments').select('user_id,student_code,college_registration_number,college_roll_number').in('user_id',rows.map(x=>x.student_id)));const byUser=new Map(enrollments.map(x=>[x.user_id,x]));return rows.map(row=>{const enrollment=byUser.get(row.student_id);return {...row,registration_number:enrollment?.college_registration_number||row.registration_number||enrollment?.student_code||row.student?.campus_id||null,roll_number:enrollment?.college_roll_number||null}}).sort((a,b)=>{const classOrder=(a.class?.session?.name||'').localeCompare(b.class?.session?.name||'')||(a.class?.branch?.code||'').localeCompare(b.class?.branch?.code||'')||(a.class?.code||'').localeCompare(b.class?.code||'');if(classOrder)return classOrder;return (a.registration_number||'').localeCompare(b.registration_number||'',undefined,{numeric:true,sensitivity:'base'})})}
 export async function loadSessionAttendance(classId,date){requireCampus();const sessionResult=await supabase.from('attendance_sessions').select('id,state,note').eq('class_id',classId).eq('session_date',date).maybeSingle();const session=check(sessionResult);if(!session)return {session:null,records:[]};const records=check(await supabase.from('attendance_records').select('student_id,status').eq('session_id',session.id));return {session,records}}
 export async function saveClassAttendance({classId,date,teacherId,rows,suspended,note}){
   requireCampus();const session=check(await supabase.from('attendance_sessions').upsert({class_id:classId,session_date:date,state:suspended?'suspended':'held',note:note||null,recorded_by:teacherId,recorded_at:new Date().toISOString()},{onConflict:'class_id,session_date'}).select('id').single());
@@ -124,8 +173,8 @@ export async function saveClassAttendance({classId,date,teacherId,rows,suspended
   if(records.length)check(await supabase.from('attendance_records').upsert(records,{onConflict:'session_id,student_id'}));return session;
 }
 export async function loadStudentAttendance(studentId){requireCampus();return check(await supabase.from('attendance_records').select('status,session:attendance_sessions(state,session_date,class:classes(code,name))').eq('student_id',studentId).order('created_at',{ascending:false}).limit(100))}
-export async function loadStudentAssignments(classIds){requireCampus();if(!classIds.length)return [];return check(await supabase.from('assignments').select('id,class_id,title,description,due_at,max_score,attachment_path,resource_url,mime_type,file_size,class:classes(name,code),submissions(id,submitted_at,score,teacher_feedback)').in('class_id',classIds).order('due_at',{ascending:true}))}
-export async function loadClassMaterials(classIds){requireCampus();if(!classIds.length)return [];return check(await supabase.from('materials').select('id,class_id,title,description,storage_path,resource_url,mime_type,file_size,created_at,class:classes(name,code)').in('class_id',classIds).order('created_at',{ascending:false}))}
+export async function loadStudentAssignments(classIds){requireCampus();if(!classIds.length)return [];return check(await supabase.from('assignments').select('id,class_id,class_subject_id,title,description,due_at,max_score,attachment_path,resource_url,mime_type,file_size,class:classes!assignments_class_id_fkey(name,code,term,branch:branches!classes_branch_id_fkey(name,code),session:academic_sessions!classes_academic_session_id_fkey(name)),class_subject:class_subjects!assignments_class_subject_fk(semester,subject:subjects!class_subjects_branch_id_subject_id_fkey(name,code)),submissions(id,submitted_at,score,teacher_feedback)').in('class_id',classIds).order('due_at',{ascending:true}))}
+export async function loadClassMaterials(classIds){requireCampus();if(!classIds.length)return [];return check(await supabase.from('materials').select('id,class_id,class_subject_id,title,description,storage_path,resource_url,mime_type,file_size,created_at,class:classes!materials_class_id_fkey(name,code,term,branch:branches!classes_branch_id_fkey(name,code),session:academic_sessions!classes_academic_session_id_fkey(name)),class_subject:class_subjects!materials_class_subject_fk(semester,subject:subjects!class_subjects_branch_id_subject_id_fkey(name,code))').in('class_id',classIds).order('created_at',{ascending:false}))}
 export async function downloadMaterial(path){requireCampus();const result=await supabase.storage.from('class-materials').createSignedUrl(path,90);return check(result).signedUrl}
 export async function loadTeacherStudents(classId){return loadClassRoster(classId)}
 export async function approveTeacher(id,approved){requireCampus();const campus=await getAdminCampus();const enrollment=check(await supabase.from('campus_enrollments').select('id').eq('campus_id',campus.id).eq('user_id',id).eq('status','pending').maybeSingle());if(!enrollment)throw new Error('No pending teacher request was found for this campus. Refresh the teacher list and try again.');const {error}=await supabase.rpc('review_campus_enrollment',{target_enrollment:enrollment.id,approve:approved});if(error)throw error;return {id,account_status:approved?'active':'suspended'}}
