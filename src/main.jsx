@@ -962,8 +962,8 @@ function AuthDialog({mode,setMode,role,setRole,user,close,notify,setUser,setProf
   const clearCampus=()=>{setCampusChecked(false);setCampusName('');setCampusBranches([]);setCampusSessions([]);setCampusPairs([]);setStudentClasses([]);setCampusCode('');setPickedBranch('');setPickedSession('');setPickedClass('')};
   const findCampus=async e=>{
     const code=e.currentTarget.value.trim().toUpperCase();
-    setCampusCode(code);
     clearCampus();
+    setCampusCode(code);
     if(!code||!isSupabaseConfigured)return;
     try{
       const {data:campus,error:campusError}=await supabase.from('campuses').select('id,campus_code,name').eq('campus_code',code).eq('is_active',true).maybeSingle();
