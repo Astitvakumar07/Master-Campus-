@@ -46,10 +46,12 @@ Deno.serve(async (req) => {
     const fullName = String(body.full_name || '').trim();
     const campusCode = String(body.campus_code || '').trim().toUpperCase();
     const collegeRegistrationNumber = String(body.college_registration_number || '').trim().toUpperCase();
+    const collegeRollNumber = String(body.college_roll_number || '').trim().toUpperCase();
     if (!['teacher', 'student'].includes(role)) return json({ error: 'Only teacher and student accounts use this registration route.' }, 400);
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 || password.length < 8 || password.length > 128 || !fullName || fullName.length > 120 || !campusCode || campusCode.length > 32) return json({ error: 'Enter a valid email, a password of 8–128 characters, a name up to 120 characters, and a Campus ID.' }, 400);
     if (!String(body.mobile || '').trim()) return json({ error: 'Enter a contact number for your campus profile.' }, 400);
     if (role === 'student' && (collegeRegistrationNumber.length < 2 || collegeRegistrationNumber.length > 80)) return json({ error: 'Enter the registration number issued to you by your college (2–80 characters).' }, 400);
+    if (role === 'student' && (collegeRollNumber.length < 1 || collegeRollNumber.length > 80)) return json({ error: 'Enter your roll number issued by your college (1–80 characters).' }, 400);
     if (role === 'student' && !String(body.address || '').trim()) return json({ error: 'Enter your residential address.' }, 400);
     if (role === 'teacher' && (!String(body.department || '').trim() || !String(body.job_title || '').trim())) return json({ error: 'Enter your department and job role or designation.' }, 400);
     for (const field of ['mobile','gender','department','job_title','address','guardian_name','guardian_mobile','emergency_contact_name','emergency_contact_mobile']) {
@@ -84,6 +86,11 @@ Deno.serve(async (req) => {
         .select('branch_id').eq('campus_id', campus.id).eq('branch_id', branchId).eq('session_id', sessionId).maybeSingle();
       if (pairError) throw pairError;
       if (!sessionBranch) return json({ error: 'That branch is not offered in the selected academic session. Choose a matching session and branch.' }, 400);
+      const { data: duplicateRoll, error: duplicateRollError } = await admin.from('campus_enrollments')
+        .select('id').eq('campus_id', campus.id).eq('branch_id', branchId).eq('session_id', sessionId)
+        .eq('college_roll_number', collegeRollNumber).maybeSingle();
+      if (duplicateRollError) throw duplicateRollError;
+      if (duplicateRoll) return json({ error: 'This roll number is already registered for that branch and session. Check the number or contact your campus admin.' }, 409);
     }
 
     const { data, error } = await admin.auth.admin.createUser({
@@ -99,6 +106,7 @@ Deno.serve(async (req) => {
         branch_id: branchId,
         session_id: sessionId,
         college_registration_number: role === 'student' ? collegeRegistrationNumber : null,
+        college_roll_number: role === 'student' ? collegeRollNumber : null,
         department: body.department || null,
         job_title: body.job_title || null,
         address: body.address || null,
@@ -130,11 +138,11 @@ Deno.serve(async (req) => {
       }
     } else {
       const { data: enrollment, error: registrationError } = await admin.from('campus_enrollments')
-        .update({ college_registration_number: collegeRegistrationNumber })
+        .update({ college_registration_number: collegeRegistrationNumber, college_roll_number: collegeRollNumber })
         .eq('campus_id', campus.id).eq('user_id', data.user.id).select('id').maybeSingle();
       if (registrationError || !enrollment) {
         await admin.auth.admin.deleteUser(data.user.id);
-        if (registrationError?.code === '23505') return json({ error: 'This college registration number is already registered in this campus.' }, 409);
+        if (registrationError?.code === '23505') return json({ error: 'This college registration number or roll number is already registered. Check the numbers or contact your campus admin.' }, 409);
         throw registrationError || new Error('Could not save your college registration number.');
       }
     }
