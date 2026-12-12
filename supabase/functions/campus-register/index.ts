@@ -10,6 +10,7 @@ const json = (body: unknown, status = 200) => new Response(JSON.stringify(body),
   headers: { ...corsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' },
 });
 const signupWindows = new Map<string, { startedAt: number; count: number }>();
+const classCatalogWindows = new Map<string, { startedAt: number; count: number }>();
 function registrationRateLimited(req: Request) {
   const forwarded = req.headers.get('cf-connecting-ip') || req.headers.get('x-real-ip') || req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
   const key = forwarded || 'unknown-client';
@@ -28,11 +29,28 @@ function registrationRateLimited(req: Request) {
   window.count++;
   return false;
 }
+function classCatalogRateLimited(req: Request) {
+  const forwarded = req.headers.get('cf-connecting-ip') || req.headers.get('x-real-ip') || req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  const key = forwarded || 'unknown-client';
+  const now = Date.now();
+  let window = classCatalogWindows.get(key);
+  const windowMs = 15 * 60_000;
+  if (!window || now - window.startedAt >= windowMs) {
+    if (!window && classCatalogWindows.size >= 10_000) {
+      for (const [candidate, item] of classCatalogWindows) if (now - item.startedAt >= windowMs) classCatalogWindows.delete(candidate);
+      if (classCatalogWindows.size >= 10_000) return true;
+    }
+    window = { startedAt: now, count: 0 };
+    classCatalogWindows.set(key, window);
+  }
+  if (window.count >= 40) return true;
+  window.count++;
+  return false;
+}
 
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
   if (req.method !== 'POST') return json({ error: 'Use POST to register a campus account.' }, 405);
-  if (registrationRateLimited(req)) return json({ error: 'Too many account requests from this network. Please wait 15 minutes and try again.' }, 429);
 
   const url = Deno.env.get('SUPABASE_URL');
   const serviceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY');
@@ -40,6 +58,29 @@ Deno.serve(async (req) => {
 
   try {
     const body = await req.json();
+    const admin = createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
+    if (body.action === 'list-classes') {
+      if (classCatalogRateLimited(req)) return json({ error: 'Too many class-list requests. Please wait a little and try again.' }, 429);
+      const campusCode = String(body.campus_code || '').trim().toUpperCase();
+      const branchId = String(body.branch_id || '');
+      const sessionId = String(body.session_id || '');
+      if (!campusCode || !/^[0-9a-f-]{36}$/i.test(branchId) || !/^[0-9a-f-]{36}$/i.test(sessionId)) return json({ error: 'Choose a valid campus, session and branch.' }, 400);
+      const { data: campus, error: campusError } = await admin.from('campuses').select('id').eq('campus_code', campusCode).eq('is_active', true).maybeSingle();
+      if (campusError) throw campusError;
+      if (!campus) return json({ error: 'Campus ID not found or inactive.' }, 404);
+      const [branchResult, sessionResult, pairResult] = await Promise.all([
+        admin.from('branches').select('id').eq('id', branchId).eq('campus_id', campus.id).eq('is_active', true).maybeSingle(),
+        admin.from('academic_sessions').select('id').eq('id', sessionId).eq('campus_id', campus.id).eq('is_active', true).maybeSingle(),
+        admin.from('session_branches').select('branch_id').eq('campus_id', campus.id).eq('branch_id', branchId).eq('session_id', sessionId).maybeSingle(),
+      ]);
+      for (const result of [branchResult, sessionResult, pairResult]) if (result.error) throw result.error;
+      if (!branchResult.data || !sessionResult.data || !pairResult.data) return json({ error: 'That branch is not active in the selected academic session.' }, 400);
+      const { data: classes, error: classesError } = await admin.from('classes').select('id,code,name,term')
+        .eq('branch_id', branchId).eq('academic_session_id', sessionId).eq('is_archived', false).order('code');
+      if (classesError) throw classesError;
+      return json({ classes: classes || [] });
+    }
+    if (registrationRateLimited(req)) return json({ error: 'Too many account requests from this network. Please wait 15 minutes and try again.' }, 429);
     const role = body.role;
     const email = String(body.email || '').trim().toLowerCase();
     const password = String(body.password || '');
@@ -58,7 +99,6 @@ Deno.serve(async (req) => {
       if (body[field] != null && String(body[field]).length > 240) return json({ error: 'One of the optional profile fields is too long.' }, 400);
     }
 
-    const admin = createClient(url, serviceKey, { auth: { persistSession: false, autoRefreshToken: false } });
     const { data: campus, error: campusError } = await admin.from('campuses')
       .select('id,campus_code').eq('campus_code', campusCode).eq('is_active', true).maybeSingle();
     if (campusError) throw campusError;
@@ -73,8 +113,9 @@ Deno.serve(async (req) => {
 
     const branchId = body.branch_id ? String(body.branch_id) : null;
     const sessionId = body.session_id ? String(body.session_id) : null;
+    const classId = body.class_id ? String(body.class_id) : null;
     if (role === 'student') {
-      if (!branchId || !sessionId) return json({ error: 'Choose a branch and academic session.' }, 400);
+      if (!branchId || !sessionId) return json({ error: 'Choose an academic session and branch.' }, 400);
       const [branchResult, sessionResult] = await Promise.all([
         admin.from('branches').select('id').eq('id', branchId).eq('campus_id', campus.id).eq('is_active', true).maybeSingle(),
         admin.from('academic_sessions').select('id').eq('id', sessionId).eq('campus_id', campus.id).eq('is_active', true).maybeSingle(),
@@ -86,6 +127,13 @@ Deno.serve(async (req) => {
         .select('branch_id').eq('campus_id', campus.id).eq('branch_id', branchId).eq('session_id', sessionId).maybeSingle();
       if (pairError) throw pairError;
       if (!sessionBranch) return json({ error: 'That branch is not offered in the selected academic session. Choose a matching session and branch.' }, 400);
+      if (classId) {
+        if (!/^[0-9a-f-]{36}$/i.test(classId)) return json({ error: 'Choose a valid class in that branch and session.' }, 400);
+        const { data: selectedClass, error: classError } = await admin.from('classes').select('id')
+          .eq('id', classId).eq('branch_id', branchId).eq('academic_session_id', sessionId).eq('is_archived', false).maybeSingle();
+        if (classError) throw classError;
+        if (!selectedClass) return json({ error: 'The selected class is not active in that branch and session. Refresh the class list and choose again.' }, 400);
+      }
       const { data: duplicateRoll, error: duplicateRollError } = await admin.from('campus_enrollments')
         .select('id').eq('campus_id', campus.id).eq('branch_id', branchId).eq('session_id', sessionId)
         .eq('college_roll_number', collegeRollNumber).maybeSingle();
@@ -145,10 +193,25 @@ Deno.serve(async (req) => {
         if (registrationError?.code === '23505') return json({ error: 'This college registration number or roll number is already registered. Check the numbers or contact your campus admin.' }, 409);
         throw registrationError || new Error('Could not save your college registration number.');
       }
+      if (classId) {
+        const { error: classRequestError } = await admin.from('class_memberships').insert({
+          class_id: classId,
+          student_id: data.user.id,
+          registration_number: collegeRegistrationNumber,
+          status: 'pending',
+        });
+        if (classRequestError) {
+          await admin.auth.admin.deleteUser(data.user.id);
+          if (classRequestError.code === '23505') return json({ error: 'This student already has a request for that class.' }, 409);
+          throw classRequestError;
+        }
+      }
     }
     return json({ ok: true, role, user_id: data.user.id, message: role === 'teacher'
       ? 'Account created. The campus admin must approve the teacher account.'
-      : 'Account created. The teacher must approve your campus enrollment.' });
+      : classId
+        ? 'Account created. The campus admin must approve your enrollment and a class teacher or campus admin must approve your class request.'
+        : 'Account created. The campus admin must approve your enrollment.' });
   } catch (err) {
     return json({ error: err instanceof Error ? err.message : 'Could not create this account.' }, 500);
   }

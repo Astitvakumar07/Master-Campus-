@@ -25,7 +25,7 @@ export async function loadMyClasses(user,role,{includeArchived=false}={}){
   }
   let query=supabase.from('classes').select(classFields).order('code');
   if(!includeArchived)query=query.eq('is_archived',false);
-  return check(await query).filter(c=>c.branch?.is_active);
+  return check(await query).filter(c=>includeArchived||c.branch?.is_active);
 }
 export async function loadStudentAvailableClasses(user){
   requireCampus();

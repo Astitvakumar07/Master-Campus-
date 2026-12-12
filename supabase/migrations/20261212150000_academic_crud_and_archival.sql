@@ -125,3 +125,53 @@ $function$;
 
 revoke all on function public.update_session_branch_subject(uuid, uuid, uuid, text, text, smallint) from public, anon;
 grant execute on function public.update_session_branch_subject(uuid, uuid, uuid, text, text, smallint) to authenticated;
+
+-- Detach a class subject without losing the class resources and attendance
+-- history that were previously published against it.
+create or replace function public.remove_class_subject(
+  p_class_id uuid,
+  p_class_subject_id uuid
+)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+as $function$
+declare
+  linked_class uuid;
+begin
+  if (select auth.uid()) is null then
+    raise exception 'Sign in as a campus administrator to remove a class subject';
+  end if;
+
+  select cs.class_id into linked_class
+  from public.class_subjects cs
+  where cs.id = p_class_subject_id
+  for update;
+
+  if linked_class is null or linked_class <> p_class_id then
+    raise exception 'This subject is not linked to the selected class';
+  end if;
+  if not public.is_campus_admin_for_class(linked_class) then
+    raise exception 'Only this campus administrator can remove the class subject';
+  end if;
+
+  -- Preserve learning material, assignment, syllabus and attendance records
+  -- as class-wide records; remove the subject-specific weekly routine.
+  update public.syllabus_units set class_subject_id = null
+  where class_id = linked_class and class_subject_id = p_class_subject_id;
+  update public.assignments set class_subject_id = null
+  where class_id = linked_class and class_subject_id = p_class_subject_id;
+  update public.materials set class_subject_id = null
+  where class_id = linked_class and class_subject_id = p_class_subject_id;
+  update public.attendance_sessions set class_subject_id = null
+  where class_id = linked_class and class_subject_id = p_class_subject_id;
+  delete from public.class_routines
+  where class_id = linked_class and class_subject_id = p_class_subject_id;
+  delete from public.class_subjects
+  where class_id = linked_class and id = p_class_subject_id;
+end;
+$function$;
+
+revoke all on function public.remove_class_subject(uuid, uuid) from public, anon;
+grant execute on function public.remove_class_subject(uuid, uuid) to authenticated;
