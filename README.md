@@ -56,6 +56,7 @@ Choose **Campus Admin** under Create account to register an administrator and cr
    - `20261211090000_lock_internal_security_definer.sql` — locks internal trigger handlers and the unused legacy campus-creation RPC from API roles.
    - `20261211110000_role_specific_profiles.sql` — adds teacher job role/designation to campus profiles.
     - `20261212072007_student_roll_and_class_admissions.sql` — adds unique branch/session roll numbers, lets assigned class teachers see just their class applicants’ enrollment details, and enables safe retry of a declined class request.
+    - `20261212110000_campus_admin_identity.sql` — allows an active campus administrator to securely update their campus name and address.
 
    Do **not** rerun `schema.sql` on an existing database. The SQL Editor does not automatically record manually run files as migrations, so keep track of which files returned success. If unsure, inspect existing tables and columns before running anything; do not run a guessed repair query. After pending migrations complete, create an academic session and branches/subjects, then share the generated Campus ID. Verify teachers under **Teachers**, assign their branch subjects, and approve student registrations under **Students**.
 

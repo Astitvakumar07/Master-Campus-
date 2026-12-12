@@ -460,6 +460,32 @@ function TeacherView({view,setView,notify,attendance,setAttendance,suspended,set
   return <SettingsView notify={notify} user={user} profile={profile} role="teacher" setProfile={setProfile}/>;
 }
 
+function CampusIdentityCard({profile,setProfile,notify}){
+  const [campus,setCampus]=useState(profile?.managedCampus||null),[editing,setEditing]=useState(false),[busy,setBusy]=useState(false),[error,setError]=useState('');
+  useEffect(()=>{
+    let active=true;
+    getAdminCampus().then(record=>{if(active){setCampus(record);setProfile?.(current=>({...current,managedCampus:record}))}}).catch(err=>{if(active)setError(err.message)});
+    return()=>{active=false};
+  },[]);
+  const save=async event=>{
+    event.preventDefault();setBusy(true);setError('');
+    const form=new FormData(event.currentTarget),name=String(form.get('name')||'').trim(),address=String(form.get('address')||'').trim();
+    try{
+      const {data,error}=await supabase.rpc('update_my_campus_identity',{p_name:name,p_address:address||null});
+      if(error)throw error;
+      const updated=Array.isArray(data)?data[0]:data;
+      if(!updated?.id)throw new Error('Campus details were not returned. Refresh and try again.');
+      setCampus(updated);setProfile?.(current=>({...current,managedCampus:updated}));setEditing(false);notify('Campus name and details saved.');
+    }catch(err){setError(err.message)}finally{setBusy(false)}
+  };
+  return <section className="panel campus-identity-card">
+    <div className="campus-identity-heading"><span className="settings-icon"><Building2 size={19}/></span><div><span className="eyebrow">CAMPUS IDENTITY · FIRST SETUP</span><h2>{campus?.name||'Name your campus'}</h2><p>{campus?`Campus ID: ${campus.campus_code}`:'Loading your campus details…'}</p></div>{campus&&<button className="btn btn-secondary" type="button" onClick={()=>{setError('');setEditing(value=>!value)}}>{editing?'Cancel':'Edit campus details'}</button>}</div>
+    {campus?.address&&<p className="campus-identity-address">{campus.address}</p>}
+    {editing&&<form className="campus-identity-form" onSubmit={save}><label>Campus name<input name="name" required maxLength={120} defaultValue={campus?.name||''} placeholder="e.g. North City College"/></label><label>Campus address<input name="address" maxLength={240} defaultValue={campus?.address||''} placeholder="City, state"/></label>{error&&<p className="form-error">{error}</p>}<button className="btn btn-primary" disabled={busy}>{busy?'Saving…':'Save campus identity'}</button></form>}
+    {!editing&&error&&<p className="form-error">{error}</p>}
+  </section>;
+}
+
 function AdminView({view,notify,user,profile,setProfile,setView}){
   if(view==='Settings')return <SettingsView notify={notify} user={user} profile={profile} role="admin" setProfile={setProfile}/>;
   if(view==='Campus calendar')return <CampusCalendar user={user} notify={notify}/>;
@@ -480,7 +506,7 @@ function AdminView({view,notify,user,profile,setProfile,setView}){
     return <><PageHeading eyebrow="CAMPUS DIRECTORY" title={view} subtitle={isStudents?'Find a student and understand their campus experience.':view==='Teachers'?'Review teacher accounts and keep profiles current.':'See the classes happening across campus.'}/><section className="panel table-panel"><div className="directory-tools"><label className="search-field"><Search size={16}/><input placeholder={`Search ${view.toLowerCase()}...`}/></label><button className="date-select">All departments <ChevronDown size={14}/></button></div>{view==='Classes'?<div className="class-list"><ClassRows/></div>:<DataTable headers={isStudents?['STUDENT','REGISTRATION','PROGRAM','ATTENDANCE']:['TEACHER','DEPARTMENT','EMAIL','STATUS']} rows={rows.map((r,i)=>!isStudents?[<div className="roster-person"><span className="avatar avatar-soft">{r[0].split(' ').map(x=>x[0]).join('')}</span><b>{r[0]}</b></div>,r[1],r[2],<Tag tone={r[3]==='Pending'?'amber':'green'}>{r[3]}</Tag>]:r)}/>}</section></>;
   }
   if(view==='Attendance')return <><PageHeading eyebrow="CAMPUS-WIDE PICTURE" title="Attendance" subtitle="A quick overview of participation across campus." action={<button className="btn btn-secondary" onClick={()=>notify('Campus attendance PDF is ready after connecting report generation.')}><ArrowDownToLine size={16}/> Export PDF</button>}/><div className="metrics-grid"><Metric icon={CheckCircle2} label="PRESENT TODAY" value="91%" detail="1,137 students checked in"/><Metric icon={Users} label="ABSENT TODAY" value="7%" detail="87 students" tone="violet"/><Metric icon={CalendarDays} label="SUSPENDED CLASSES" value="02" detail="Holiday schedule" tone="mint"/></div><section className="panel table-panel"><PanelHeader title="Class attendance" subtitle="Today · October 5, 2026"/><DataTable headers={['CLASS','TEACHER','PRESENT','ABSENT','SESSION']} rows={ [['CS301 · Data Structures','Meera Shah','30 / 32','2',<Tag>Recorded</Tag>],['CS408 · Machine Learning','Ishaan Rao','25 / 28','3',<Tag>Recorded</Tag>],['BUS102 · Accounting','Nisha Patel','—','—',<Tag tone="gray">Suspended</Tag>]]}/></section></>;
-  return <><PageHeading eyebrow="CAMPUS ADMINISTRATION" title="Campus overview" subtitle="A steady view of your campus, with the things that need attention."/><Dashboard role="admin" displayName={profile?.full_name||'Campus Admin'} profile={profile} setView={()=>{}} notify={notify}/></>;
+  return <><PageHeading eyebrow="CAMPUS ADMINISTRATION" title="Campus overview" subtitle="Set your campus identity first, then organise its sessions, branches and classes."/><CampusIdentityCard profile={profile} setProfile={setProfile} notify={notify}/><Dashboard role="admin" displayName={profile?.full_name||'Campus Admin'} profile={profile} setView={()=>{}} notify={notify}/></>;
 }
 
 function AdminSessions({notify}){
@@ -934,9 +960,9 @@ function AuthDialog({mode,setMode,role,setRole,user,close,notify,setUser,setProf
             <label>Full name<input name="name" autoComplete="name" required placeholder="Your full name"/></label>
             <div className="form-row"><label>Mobile number<input name="phone" inputMode="tel" maxLength="40" required placeholder="+91"/></label><label>Gender<select name="gender"><option value="">Choose…</option><option>Woman</option><option>Man</option><option>Non-binary</option><option>Prefer not to say</option></select></label></div>
             {role==='admin'?<>
-              <label>Campus name<input name="campus_name" required placeholder="e.g. Master Campus Institute"/></label>
+              <label>Campus name<input name="campus_name" required maxLength={120} placeholder="e.g. Master Campus Institute"/></label>
               <label>Campus address<input name="campus_address" placeholder="City, state"/></label>
-              <p className="form-note"><Building2 size={14}/> Your campus will be created with a unique Campus ID. You can then add branches and verify teachers and students.</p>
+              <p className="form-note"><Building2 size={14}/> Set the official campus name first. Students and teachers will see this name when they enter the Campus ID. You can update the name and address later from the campus overview.</p>
             </>:<>
               <label>Campus ID<input name="campus_code" required placeholder="e.g. MC-7FA93C21" onChange={()=>{clearCampus();setError('')}} onBlur={findCampus}/></label>
               {campusChecked&&<>
