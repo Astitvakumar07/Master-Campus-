@@ -4,28 +4,34 @@ import { cleanResourceUrl, validateCampusFile } from './fileRules.js';
 function requireCampus(){if(!isSupabaseConfigured||!supabase)throw new Error('Connect Supabase in .env before saving campus data.')}
 function check({data,error}){if(error)throw error;return data}
 
-export async function loadMyClasses(user,role){
+export async function loadMyClasses(user,role,{includeArchived=false}={}){
   requireCampus();
-  const classFields='id,code,name,department,course_level,term,description,branch_id,academic_session_id,branch:branches!classes_branch_id_fkey(name,code),session:academic_sessions!classes_academic_session_id_fkey(name)';
-  if(role==='student')return check(await supabase.from('class_memberships').select(`id,status,class:classes!class_memberships_class_id_fkey(${classFields})`).eq('student_id',user.id).eq('status','active')).map(x=>x.class).filter(Boolean);
+  const classFields='id,code,name,department,course_level,term,description,branch_id,academic_session_id,is_archived,branch:branches!classes_branch_id_fkey(name,code,is_active),session:academic_sessions!classes_academic_session_id_fkey(name,is_active)';
+  if(role==='student'){
+    const memberships=check(await supabase.from('class_memberships').select('class_id').eq('student_id',user.id).eq('status','active'));
+    if(!memberships.length)return [];
+    return check(await supabase.from('classes').select(classFields).in('id',[...new Set(memberships.map(x=>x.class_id))]).eq('is_archived',false)).filter(c=>c.branch?.is_active);
+  }
   if(role==='teacher'){
     const direct=await supabase.from('class_teachers').select('class_id').eq('teacher_id',user.id);
     if(direct.error)throw direct.error;
     const classIds=[...new Set((direct.data||[]).map(x=>x.class_id).filter(Boolean))];
     if(!classIds.length)return [];
-    const classes=check(await supabase.from('classes').select(classFields).in('id',classIds).eq('is_archived',false).order('code'));
+    const classes=check(await supabase.from('classes').select(classFields).in('id',classIds).eq('is_archived',false).order('code')).filter(c=>c.branch?.is_active);
     const assignments=await queryClassSubjectTeacherAssignments(user.id);
     const byClass=new Map();
     for(const item of assignments){const items=byClass.get(item.class_id)||[];items.push({id:item.class_subject_id,subject:item.subject,semester:item.semester});byClass.set(item.class_id,items)}
     return classes.map(c=>({...c,teachingSubjects:byClass.get(c.id)||[]}));
   }
-  return check(await supabase.from('classes').select(classFields).eq('is_archived',false).order('code'));
+  let query=supabase.from('classes').select(classFields).order('code');
+  if(!includeArchived)query=query.eq('is_archived',false);
+  return check(await query).filter(c=>c.branch?.is_active);
 }
 export async function loadStudentAvailableClasses(user){
   requireCampus();
   const enrollment=check(await supabase.from('campus_enrollments').select('branch_id,session_id').eq('user_id',user.id).eq('status','active').maybeSingle());
   if(!enrollment?.branch_id||!enrollment?.session_id)return [];
-  const classes=check(await supabase.from('classes').select('id,code,name,department,course_level,term,branch_id,academic_session_id,branch:branches!classes_branch_id_fkey(name,code),session:academic_sessions!classes_academic_session_id_fkey(name)').eq('branch_id',enrollment.branch_id).eq('academic_session_id',enrollment.session_id).eq('is_archived',false).order('code'));
+  const classes=check(await supabase.from('classes').select('id,code,name,department,course_level,term,branch_id,academic_session_id,branch:branches!classes_branch_id_fkey(name,code,is_active),session:academic_sessions!classes_academic_session_id_fkey(name)').eq('branch_id',enrollment.branch_id).eq('academic_session_id',enrollment.session_id).eq('is_archived',false).eq('branch.is_active',true).order('code'));
   if(!classes.length)return [];
   const memberships=check(await supabase.from('class_memberships').select('class_id,status').eq('student_id',user.id).in('class_id',classes.map(row=>row.id)));
   const statusByClass=new Map(memberships.map(row=>[row.class_id,row.status]));
@@ -42,7 +48,9 @@ export async function createClass(user,fields){
   requireCampus();
   return check(await supabase.rpc('create_campus_class',{p_class_data:{...fields,code:fields.code.trim().toUpperCase()},p_subject_ids:fields.subject_ids||[]}));
 }
-export async function listBranches(){requireCampus();return check(await supabase.from('branches').select('id,name,code,description').eq('is_active',true).order('name'))}
+export async function updateClassDetails(classId,fields){requireCampus();return check(await supabase.from('classes').update(fields).eq('id',classId).select().single())}
+export async function setClassArchived(classId,isArchived){requireCampus();return check(await supabase.from('classes').update({is_archived:isArchived}).eq('id',classId).select('id,is_archived').single())}
+export async function listBranches({includeInactive=false}={}){requireCampus();let query=supabase.from('branches').select('id,name,code,description,is_active').order('name');if(!includeInactive)query=query.eq('is_active',true);return check(await query)}
 export async function listSubjects(branchId){requireCampus();let q=supabase.from('subjects').select('id,branch_id,name,code').order('name');if(branchId)q=q.eq('branch_id',branchId);return check(await q)}
 export async function loadClassSubjects(classId){
   requireCampus();
@@ -61,14 +69,14 @@ export async function loadClassRoutines(classIds){
   const classIdsWithRows=[...new Set(rows.map(row=>row.class_id))];
   const [classSubjects,classes]=await Promise.all([
     subjectIds.length?supabase.from('class_subjects').select('id,subject_id,semester').in('id',subjectIds):Promise.resolve({data:[],error:null}),
-    supabase.from('classes').select('id,name,code').in('id',classIdsWithRows),
+    supabase.from('classes').select('id,name,code,is_archived').in('id',classIdsWithRows),
   ]);
   if(classSubjects.error)throw classSubjects.error;
   if(classes.error)throw classes.error;
   const links=classSubjects.data||[],linkedSubjectIds=[...new Set(links.map(link=>link.subject_id))];
   const subjects=linkedSubjectIds.length?check(await supabase.from('subjects').select('id,name,code').in('id',linkedSubjectIds)):[];
   const linkById=new Map(links.map(link=>[link.id,link])),subjectById=new Map(subjects.map(subject=>[subject.id,subject])),classById=new Map((classes.data||[]).map(row=>[row.id,row]));
-  return rows.map(row=>{const link=linkById.get(row.class_subject_id);return {...row,class:classById.get(row.class_id)||null,class_subject:link?{...link,subject:subjectById.get(link.subject_id)||null}:null}});
+  return rows.map(row=>{const link=linkById.get(row.class_subject_id);return {...row,class:classById.get(row.class_id)||null,class_subject:link?{...link,subject:subjectById.get(link.subject_id)||null}:null}}).filter(row=>row.class&&!row.class.is_archived);
 }
 export async function loadCampusRoutines(){
   requireCampus();
@@ -76,7 +84,7 @@ export async function loadCampusRoutines(){
   if(!rows.length)return [];
   const classIds=[...new Set(rows.map(row=>row.class_id))],classSubjectIds=[...new Set(rows.map(row=>row.class_subject_id).filter(Boolean))],teacherIds=[...new Set(rows.map(row=>row.teacher_id).filter(Boolean))];
   const [classRows,subjectRows,teacherRows]=await Promise.all([
-    supabase.from('classes').select('id,code,name,term,branch_id,academic_session_id').in('id',classIds),
+    supabase.from('classes').select('id,code,name,term,branch_id,academic_session_id,is_archived').in('id',classIds),
     classSubjectIds.length?supabase.from('class_subjects').select('id,subject_id,semester').in('id',classSubjectIds):Promise.resolve({data:[],error:null}),
     teacherIds.length?supabase.from('profiles').select('id,full_name,email').in('id',teacherIds):Promise.resolve({data:[],error:null}),
   ]);
@@ -84,12 +92,12 @@ export async function loadCampusRoutines(){
   const classes=classRows.data||[],classSubjects=subjectRows.data||[],subjectIds=[...new Set(classSubjects.map(row=>row.subject_id))],branchIds=[...new Set(classes.map(row=>row.branch_id).filter(Boolean))],sessionIds=[...new Set(classes.map(row=>row.academic_session_id).filter(Boolean))];
   const [subjects,branches,sessions]=await Promise.all([
     subjectIds.length?supabase.from('subjects').select('id,name,code').in('id',subjectIds):Promise.resolve({data:[],error:null}),
-    branchIds.length?supabase.from('branches').select('id,name,code').in('id',branchIds):Promise.resolve({data:[],error:null}),
+    branchIds.length?supabase.from('branches').select('id,name,code,is_active').in('id',branchIds):Promise.resolve({data:[],error:null}),
     sessionIds.length?supabase.from('academic_sessions').select('id,name').in('id',sessionIds):Promise.resolve({data:[],error:null}),
   ]);
   for(const result of [subjects,branches,sessions])if(result.error)throw result.error;
   const classById=new Map(classes.map(row=>[row.id,row])),classSubjectById=new Map(classSubjects.map(row=>[row.id,row])),subjectById=new Map((subjects.data||[]).map(row=>[row.id,row])),branchById=new Map((branches.data||[]).map(row=>[row.id,row])),sessionById=new Map((sessions.data||[]).map(row=>[row.id,row])),teacherById=new Map((teacherRows.data||[]).map(row=>[row.id,row]));
-  return rows.map(row=>{const cls=classById.get(row.class_id),link=classSubjectById.get(row.class_subject_id);return {...row,class:cls?{...cls,branch:branchById.get(cls.branch_id)||null,session:sessionById.get(cls.academic_session_id)||null}:null,class_subject:link?{...link,subject:subjectById.get(link.subject_id)||null}:null,teacher:teacherById.get(row.teacher_id)||null}});
+  return rows.map(row=>{const cls=classById.get(row.class_id),link=classSubjectById.get(row.class_subject_id);return {...row,class:cls?{...cls,branch:branchById.get(cls.branch_id)||null,session:sessionById.get(cls.academic_session_id)||null}:null,class_subject:link?{...link,subject:subjectById.get(link.subject_id)||null}:null,teacher:teacherById.get(row.teacher_id)||null}}).filter(row=>row.class&&!row.class.is_archived&&row.class.branch?.is_active);
 }
 export async function saveClassRoutine(user,fields){
   requireCampus();
@@ -107,30 +115,33 @@ async function queryClassSubjectTeacherAssignments(teacherId){
   const classIds=[...new Set(rows.map(x=>x.class_id))],classSubjectIds=[...new Set(rows.map(x=>x.class_subject_id))],teacherIds=[...new Set(rows.map(x=>x.teacher_id))];
   const [classSubjects,classes,teachers]=await Promise.all([
     supabase.from('class_subjects').select('id,class_id,branch_id,subject_id,academic_session_id,semester').in('id',classSubjectIds),
-    supabase.from('classes').select('id,code,name,term,branch_id,academic_session_id').in('id',classIds),
+    supabase.from('classes').select('id,code,name,term,branch_id,academic_session_id,is_archived').in('id',classIds),
     supabase.from('profiles').select('id,full_name,email').in('id',teacherIds),
   ]);
   for(const result of [classSubjects,classes,teachers])if(result.error)throw result.error;
   const subjectIds=[...new Set((classSubjects.data||[]).map(x=>x.subject_id))],branchIds=[...new Set((classes.data||[]).map(x=>x.branch_id).filter(Boolean))],sessionIds=[...new Set((classes.data||[]).map(x=>x.academic_session_id).filter(Boolean))];
   const [subjects,branches,sessions]=await Promise.all([
     subjectIds.length?supabase.from('subjects').select('id,name,code').in('id',subjectIds):Promise.resolve({data:[],error:null}),
-    branchIds.length?supabase.from('branches').select('id,name,code').in('id',branchIds):Promise.resolve({data:[],error:null}),
+    branchIds.length?supabase.from('branches').select('id,name,code,is_active').in('id',branchIds):Promise.resolve({data:[],error:null}),
     sessionIds.length?supabase.from('academic_sessions').select('id,name').in('id',sessionIds):Promise.resolve({data:[],error:null}),
   ]);
   for(const result of [subjects,branches,sessions])if(result.error)throw result.error;
   const byClassSubject=new Map((classSubjects.data||[]).map(x=>[x.id,x])),byClass=new Map((classes.data||[]).map(x=>[x.id,x])),bySubject=new Map((subjects.data||[]).map(x=>[x.id,x])),byBranch=new Map((branches.data||[]).map(x=>[x.id,x])),bySession=new Map((sessions.data||[]).map(x=>[x.id,x])),byTeacher=new Map((teachers.data||[]).map(x=>[x.id,x]));
-  return rows.map(x=>{const link=byClassSubject.get(x.class_subject_id),classRow=byClass.get(x.class_id);return {...x,class:classRow,branch:byBranch.get(classRow?.branch_id),session:bySession.get(classRow?.academic_session_id),subject:bySubject.get(link?.subject_id),semester:link?.semester??null,teacher:byTeacher.get(x.teacher_id)}}).filter(x=>x.class&&x.subject);
+  return rows.map(x=>{const link=byClassSubject.get(x.class_subject_id),classRow=byClass.get(x.class_id),branch=byBranch.get(classRow?.branch_id);return {...x,class:classRow,branch,session:bySession.get(classRow?.academic_session_id),subject:bySubject.get(link?.subject_id),semester:link?.semester??null,teacher:byTeacher.get(x.teacher_id)}}).filter(x=>x.class&&!x.class.is_archived&&x.branch?.is_active&&x.subject);
 }
 export async function loadTeacherAssignments(){return queryClassSubjectTeacherAssignments()}
 export async function loadTeacherClassSubjectAssignments(user){return queryClassSubjectTeacherAssignments(user.id)}
 export async function getAdminCampus(){requireCampus();const {data,error}=await supabase.from('campus_admins').select('campus_id,campus:campuses(id,name,campus_code,address)').eq('user_id',(await supabase.auth.getUser()).data.user.id).limit(1).maybeSingle();if(error)throw error;if(!data)throw new Error('Your account has not been assigned to a campus yet.');return data.campus}
 export async function createBranch(user,fields){requireCampus();const campus=await getAdminCampus();return check(await supabase.from('branches').insert({...fields,campus_id:campus.id,code:fields.code.trim().toUpperCase(),created_by:user.id}).select().single())}
 export async function createAcademicSession(fields){requireCampus();const campus=await getAdminCampus();return check(await supabase.from('academic_sessions').insert({...fields,campus_id:campus.id}).select().single())}
+export async function updateAcademicSession(sessionId,fields){requireCampus();return check(await supabase.from('academic_sessions').update(fields).eq('id',sessionId).select().single())}
+export async function updateBranch(branchId,fields){requireCampus();const payload={...fields};if(payload.code)payload.code=payload.code.trim().toUpperCase();return check(await supabase.from('branches').update(payload).eq('id',branchId).select().single())}
 export async function linkBranchToSession(user,sessionId,branchId){requireCampus();const campus=await getAdminCampus();return check(await supabase.from('session_branches').insert({campus_id:campus.id,session_id:sessionId,branch_id:branchId,created_by:user.id}).select().single())}
 export async function listSessionBranchLinks(){requireCampus();return check(await supabase.from('session_branches').select('session_id,branch_id,current_semester,session:academic_sessions(id,name,is_active),branch:branches(id,name,code,is_active)').order('created_at'))}
 export async function listSessionBranchSubjects(sessionId,branchId,semester){requireCampus();if(!sessionId||!branchId)return [];let query=supabase.from('session_branch_subjects').select('subject_id,semester').eq('session_id',sessionId).eq('branch_id',branchId);if(semester)query=query.eq('semester',Number(semester));const links=check(await query);if(!links.length)return [];const subjects=check(await supabase.from('subjects').select('id,branch_id,name,code').in('id',links.map(x=>x.subject_id)).order('name'));const semesterBySubject=new Map(links.map(x=>[x.subject_id,x.semester]));return subjects.map(subject=>({...subject,semester:semesterBySubject.get(subject.id)||1}))}
 export async function addSessionBranchSubject({sessionId,branchId,name,code,semester=1,userId}){requireCampus();const campus=await getAdminCampus(),normalizedCode=code.trim().toUpperCase(),subjectSemester=Number(semester);if(!Number.isInteger(subjectSemester)||subjectSemester<1||subjectSemester>12)throw new Error('Choose a semester from 1 to 12.');let subject=check(await supabase.from('subjects').select('id,branch_id,name,code').eq('branch_id',branchId).eq('code',normalizedCode).maybeSingle());if(!subject){const created=await supabase.from('subjects').insert({branch_id:branchId,name:name.trim(),code:normalizedCode}).select('id,branch_id,name,code').single();if(created.error){if(created.error.code!=='23505')throw created.error;subject=check(await supabase.from('subjects').select('id,branch_id,name,code').eq('branch_id',branchId).eq('code',normalizedCode).maybeSingle());if(!subject)throw created.error}else subject=created.data}const existing=check(await supabase.from('session_branch_subjects').select('semester').eq('session_id',sessionId).eq('branch_id',branchId).eq('subject_id',subject.id).maybeSingle());if(existing){if(Number(existing.semester)!==subjectSemester)throw new Error(`This subject is already assigned to Semester ${existing.semester} in this batch. Remove it first before moving it.`);return subject}const {error}=await supabase.from('session_branch_subjects').insert({campus_id:campus.id,session_id:sessionId,branch_id:branchId,subject_id:subject.id,semester:subjectSemester,created_by:userId});if(error)throw error;return subject}
 export async function removeSessionBranchSubject({sessionId,branchId,subjectId}){requireCampus();const {data,error}=await supabase.from('session_branch_subjects').delete().eq('session_id',sessionId).eq('branch_id',branchId).eq('subject_id',subjectId).select('subject_id').maybeSingle();if(error)throw error;if(!data)throw new Error('This subject was not removed. Refresh the curriculum list and try again.');return data}
+export async function updateSessionBranchSubject({sessionId,branchId,subjectId,name,code,semester}){requireCampus();const {data,error}=await supabase.rpc('update_session_branch_subject',{p_session_id:sessionId,p_branch_id:branchId,p_subject_id:subjectId,p_name:name.trim(),p_code:code.trim().toUpperCase(),p_semester:Number(semester)});if(error)throw error;return data}
 export async function updateCohortSemester(sessionId,branchId,semester){requireCampus();if(!Number.isInteger(semester)||semester<1||semester>12)throw new Error('Choose a semester from 1 to 12.');return check(await supabase.from('session_branches').update({current_semester:semester}).eq('session_id',sessionId).eq('branch_id',branchId).select('current_semester').single())}
 export async function createSubject(fields){requireCampus();return check(await supabase.from('subjects').insert({...fields,code:fields.code.trim().toUpperCase()}).select().single())}
 export async function assignTeacherToClassSubject({classId,classSubjectId,teacherId,adminId}){
